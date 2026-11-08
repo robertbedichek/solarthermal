@@ -154,6 +154,17 @@ unsigned long peak_tank_temperature_time;
 
 float ema_alpha = 0.2; // Smoothing factor (0 = slow response, 1 = no filtering)
 
+// Spa jump filter (Rob, 2026-11-08): since 2026-11-05 the spa TMP36 drops out for seconds to minutes (an
+// intermittent connection, reading low), so a spa reading more than spa_max_step_F from the last accepted one is
+// ignored.  If they disagree for spa_jump_accept_ms straight, the new value is taken, so a real change or a dead
+// sensor still shows.  Spa water can't move 2 F in half a second; the spa temperature is display only.
+const float spa_max_step_F = 2.0;
+const unsigned long spa_jump_accept_ms = 5 * 60 * 1000UL;
+float spa_last_accepted_F;
+bool spa_have_accepted;
+unsigned long spa_rejecting_since;   // millis() of the first ignored reading in the current run, 0 when none
+unsigned long spa_rejected_count;    // Readings ignored since boot
+
 Task read_time_and_sensor_inputs(500, TASK_FOREVER, &read_time_and_sensor_inputs_callback, &ts, true);
 Task print_status_to_serial(TASK_SECOND, TASK_FOREVER, &print_status_to_serial_callback, &ts, true);
 
@@ -594,6 +605,21 @@ void read_time_and_sensor_inputs_callback(void)
     }
     millivolts /= NUM_SAMPLES - 2 * TRIM_COUNT;
     float temp_F = (millivolts - 500.0) / 10.0 * 9.0 / 5.0 + 32.0 + t->calibration_offset_F;  // TMP36
+    if (i == spa_e && spa_have_accepted && fabsf(temp_F - spa_last_accepted_F) > spa_max_step_F) {
+      if (spa_rejecting_since == 0) {
+        spa_rejecting_since = millis() | 1;
+      }
+      if (millis() - spa_rejecting_since < spa_jump_accept_ms) {
+        spa_rejected_count++;
+        continue;   // Keep the last value (and its validity)
+      }
+      out.printf("# spa reading %.1f F differed from %.1f F for 5 min; taking it\n", temp_F, spa_last_accepted_F);
+    }
+    if (i == spa_e) {
+      spa_last_accepted_F = temp_F;
+      spa_have_accepted = true;
+      spa_rejecting_since = 0;
+    }
     if (temp_F >= t->lower_bound_F && temp_F <= t->upper_bound_F) {
       t->temperature_valid = true;
       t->temperature_F = first_time ? temp_F : ema_alpha * temp_F + (1 - ema_alpha) * t->temperature_F;
@@ -1988,7 +2014,7 @@ void handle_status(void)
     s += "  \"" + String(names[i]) + "_F\": " + String(temps[i].temperature_F, 1) + ", \"" + String(names[i]) +
          "_valid\": " + String(temps[i].temperature_valid ? "true" : "false") + ",\n";
   }
-  s += "  \"average_panel_F\": " + String(average_panel_temperature_F, 1) + ",\n";
+  s += "  \"average_panel_F\": " + String(average_panel_temperature_F, 1) + ", \"spa_jumps_ignored\": " + String(spa_rejected_count) + ",\n";
   s += "  \"solar_pump\": " + String(solar_pump_on()) + ", \"recirc_pump\": " + String(recirc_pump_on()) +
        ", \"takagi\": " + String(takagi_on()) + ", \"spa_electric\": " + String(spa_heater_relay_on()) + ",\n";
   s += "  \"spa_valve_open\": " + String(spa_heat_ex_valve_open()) + ", \"spa_call\": " + String(spa_calling_for_heat()) + ",\n";
